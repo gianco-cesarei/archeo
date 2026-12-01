@@ -11,6 +11,7 @@ import os
 import sys
 import re
 import json
+import shlex
 import ssl
 import urllib.request
 import urllib.parse
@@ -104,6 +105,7 @@ def resolve_spotify_entity(url: str) -> Optional[Dict[str, Any]]:
             "artist": artist_str,
             "album": title,
             "cover_url": cover_url,
+            "duration_ms": entity.get("duration"),
             "query": f"{artist_str} - {title} Official Audio"
         })
     else:
@@ -111,13 +113,15 @@ def resolve_spotify_entity(url: str) -> Optional[Dict[str, Any]]:
         raw_tracks = entity.get("trackList", [])
         for idx, t in enumerate(raw_tracks, 1):
             t_title = t.get("title", f"Track {idx}")
-            t_artist = t.get("subtitle", subtitle or "Various Artists")
+            # Spotify separates artists with non-breaking spaces (\xa0); normalize them.
+            t_artist = t.get("subtitle", subtitle or "Various Artists").replace("\xa0", " ")
             tracks_data.append({
                 "index": idx,
                 "title": t_title,
                 "artist": t_artist,
                 "album": title,
                 "cover_url": cover_url,
+                "duration_ms": t.get("duration"),
                 "query": f"{t_artist} - {t_title} Audio"
             })
 
@@ -127,6 +131,49 @@ def resolve_spotify_entity(url: str) -> Optional[Dict[str, Any]]:
         "cover_url": cover_url,
         "tracks": tracks_data
     }
+
+
+# Max gap (seconds) between the Spotify duration and the downloaded audio.
+# Avoids picking hour-long DJ sets, short edits or previews instead of the track.
+DURATION_TOLERANCE_S = float(os.environ.get("ARCHEO_DURATION_TOLERANCE", "15"))
+
+
+def audio_duration_s(path: str) -> Optional[float]:
+    """Duration of a local audio file in seconds (ffprobe), or None."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        return float(r.stdout.strip())
+    except Exception:
+        return None
+
+
+def find_youtube_match(artist: str, title: str, duration_ms: int, n: int = 10) -> Optional[Dict[str, Any]]:
+    """Search YouTube and return the result whose duration is closest to Spotify's,
+    within DURATION_TOLERANCE_S. None if no result is close enough."""
+    target = duration_ms / 1000
+    first_artist = artist.split(",")[0].strip()
+    cmd = ["yt-dlp", "--no-update", "--flat-playlist", "-j", f"ytsearch{n}:{first_artist} {title}"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except Exception:
+        return None
+    best = None
+    for line in r.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        dur = e.get("duration")
+        if not dur:
+            continue
+        diff = abs(dur - target)
+        if diff <= DURATION_TOLERANCE_S and (best is None or diff < best["diff"]):
+            url = e.get("url") or f"https://www.youtube.com/watch?v={e.get('id')}"
+            best = {"url": url, "title": e.get("title"), "duration": dur, "diff": diff}
+    return best
 
 
 def download_single_spotify_track(
@@ -142,12 +189,19 @@ def download_single_spotify_track(
     album = track_info.get("album", "Spotify Release")
     query = track_info.get("query", f"{artist} - {title}")
     cover_url = track_info.get("cover_url", "")
+    duration_ms = track_info.get("duration_ms")
 
     clean_artist = sanitize_filename(artist)
     clean_title = sanitize_filename(title)
     track_str = f"{idx:02d}" if total < 100 else f"{idx:03d}"
     filename = f"{track_str}. {clean_artist} - {clean_title}.mp3"
     out_path = os.path.join(output_dir, filename)
+
+    if os.path.exists(out_path) and duration_ms:
+        d = audio_duration_s(out_path)
+        if d is not None and abs(d - duration_ms / 1000) > DURATION_TOLERANCE_S:
+            print(f"[{idx}/{total}] ♻️ Wrong version on disk ({d:.0f}s vs {duration_ms/1000:.0f}s), re-downloading: {filename}")
+            os.remove(out_path)
 
     if os.path.exists(out_path) and os.path.getsize(out_path) > 100000:
         print(f"[{idx}/{total}] ⏩ Already exists: {filename}")
@@ -166,12 +220,20 @@ def download_single_spotify_track(
 
     print(f"[{idx}/{total}] ⬇️ Downloading: {clean_artist} – {clean_title}...")
 
-    metadata_args = (
-        f'-metadata title="{title}" '
-        f'-metadata artist="{artist}" '
-        f'-metadata album="{album}" '
-        f'-metadata track="{idx}/{total}" '
-        f'-metadata genre="{genre}" '
+    # With a known Spotify duration, download the exact YouTube result that matches it.
+    target = f"ytsearch1:{query}"
+    if duration_ms:
+        match = find_youtube_match(artist, title, duration_ms)
+        if not match:
+            print(f"[{idx}/{total}] ⚠️ No YouTube version within ±{DURATION_TOLERANCE_S:.0f}s of {duration_ms/1000:.0f}s: {filename}")
+            return None
+        target = match["url"]
+
+    # shlex.quote: titles like 'Exotika (12" Mix)' broke yt-dlp's argument parsing.
+    metadata_args = " ".join(
+        f"-metadata {k}={shlex.quote(str(v))}"
+        for k, v in (("title", title), ("artist", artist), ("album", album),
+                     ("track", f"{idx}/{total}"), ("genre", genre))
     )
 
     cmd = [
@@ -188,7 +250,7 @@ def download_single_spotify_track(
         "--default-search", "ytsearch1",
         "--postprocessor-args", f"ffmpeg:{metadata_args}",
         "-o", out_path,
-        f"ytsearch1:{query}"
+        target
     ]
 
     try:
@@ -203,6 +265,13 @@ def download_single_spotify_track(
             if os.path.exists(out_path):
                 try: os.remove(out_path)
                 except Exception: pass
+            return None
+
+    if os.path.exists(out_path) and duration_ms:
+        d = audio_duration_s(out_path)
+        if d is not None and abs(d - duration_ms / 1000) > DURATION_TOLERANCE_S:
+            print(f"[{idx}/{total}] ❌ Downloaded audio is {d:.0f}s, Spotify says {duration_ms/1000:.0f}s; discarded: {filename}")
+            os.remove(out_path)
             return None
 
     if os.path.exists(out_path) and os.path.getsize(out_path) > 100000:
