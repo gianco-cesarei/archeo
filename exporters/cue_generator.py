@@ -26,7 +26,7 @@ def seconds_to_cue_time(seconds: float) -> str:
     """
     Converts seconds float to Red Book Standard MM:SS:FF format (75 frames per second).
     """
-    total_frames = int(round(max(0.0, seconds) * 75))
+    total_frames = int(max(0.0, seconds) * 75 + 0.5)  # round half up (round() is banker's)
     frames = total_frames % 75
     total_seconds = total_frames // 75
     minutes = total_seconds // 60

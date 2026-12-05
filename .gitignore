@@ -18,3 +18,9 @@ data/audio/*
 .AppleDouble
 .LSOverride
 ._*
+
+# Local environment and Soulseek data
+.venv/
+data/slskd/
+.archeo_tmp/
+venv/
