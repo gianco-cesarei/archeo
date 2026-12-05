@@ -110,84 +110,18 @@ class DropDownloader:
             )
         return self._download_single_track_youtube(track_num, artist, title, album_title, genre, year)
 
-    def _download_single_track_youtube(self, track_num: int, artist: str, title: str, album_title: str, genre: str, year: str = "") -> Optional[str]:
+    def _download_single_track_youtube(self, track_num: int, artist: str, title: str, album_title: str, genre: str, year: str = "", use_soulseek: bool | None = None) -> Optional[str]:
         """
-        Searches for and downloads an individual track in MP3 via YouTube.
-        Uses a resilient multi-query search cascade with format and player client fallbacks.
+        Downloads an individual track with the Drops web engine (engine/):
+        Soulseek (if slskd answers) -> SoundCloud -> validated YouTube search.
+        ``year`` is ignored: the release year is written only from real release
+        metadata, never guessed.
         """
-        track_str = f"{track_num:02d}"
-        safe_artist = artist.strip() or "Various Artists"
-        safe_title = title.strip()
-        filename = f"{track_str}. {safe_artist} - {safe_title}.mp3".replace("/", "-")
-        out_path = os.path.join(self.output_dir, filename)
+        from engine.local import TrackRef, download_track
 
-        if os.path.exists(out_path) and os.path.getsize(out_path) > 100000:
-            print(f"[Archeo] ⏩ Track already exists: {filename}")
-            return out_path
-
-        clean_artist = _clean_text(safe_artist)
-        clean_title = _clean_text(safe_title)
-
-        queries = []
-        seen = set()
-        for candidate in [
-            f"ytsearch5:{safe_artist} - {safe_title} audio",
-            f"ytsearch5:{clean_artist} {clean_title}",
-            f"ytsearch5:{safe_artist} - {safe_title}",
-            f"ytsearch5:{clean_title}",
-        ]:
-            if candidate and candidate not in seen:
-                seen.add(candidate)
-                queries.append(candidate)
-
-        print(f"[Archeo] 🔍 Searching and downloading: {track_str}. {safe_artist} – {safe_title}")
-
-        # Post-processor args for metadata
-        metadata_args = (
-            f'-metadata title="{safe_title}" '
-            f'-metadata artist="{safe_artist}" '
-            f'-metadata album="{album_title}" '
-            f'-metadata track="{track_num}" '
-            f'-metadata genre="{genre}" '
-        )
-        if year:
-            metadata_args += f'-metadata date="{year}" '
-
-        client_args_tiers = [
-            "youtube:player_client=mweb,tv,web_creator",
-            "youtube:player_client=mweb,android",
-            "youtube:player_client=android,ios",
-        ]
-        format_options = ["ba/b", "bestaudio/best", "best"]
-
-        for q_idx, search_query in enumerate(queries):
-            for tier in client_args_tiers:
-                for fmt in format_options:
-                    cmd = [
-                        "yt-dlp",
-                        "--no-check-certificate",
-                        "--remote-components", "ejs:github",
-                        "--extractor-args", tier,
-                        "-f", fmt,
-                        "-x",
-                        "--audio-format", "mp3",
-                        "--audio-quality", "0",
-                        "--embed-thumbnail",
-                        "--add-metadata",
-                        "--postprocessor-args", f"ffmpeg:{metadata_args}",
-                        "-o", out_path,
-                        search_query
-                    ]
-                    try:
-                        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-                        if os.path.exists(out_path) and os.path.getsize(out_path) > 10000:
-                            print(f"[Archeo] ✅ Successfully downloaded: {filename}")
-                            return out_path
-                    except Exception as exc:
-                        if os.path.exists(out_path):
-                            os.remove(out_path)
-                        continue
-
-        print(f"[Archeo] ❌ Could not download {filename} after all search fallbacks.")
-        return None
-
+        if use_soulseek is None:
+            # in 'dropsoul' mode the DropSoul engine already tried Soulseek
+            use_soulseek = self.mode != "dropsoul"
+        ref = TrackRef(artist=artist.strip() or "Various Artists", title=title.strip(), album=album_title, source="text")
+        res = download_track(ref, self.output_dir, index=track_num, genre=genre, use_soulseek=use_soulseek)
+        return res["file_path"] if res else None

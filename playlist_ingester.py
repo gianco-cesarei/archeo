@@ -27,29 +27,20 @@ DEFAULT_AUDIO_ROOT = os.path.abspath(
 
 
 def tag_audio_key_bpm(file_path: str, key_name: str, camelot_key: str, bpm: float):
-    """Tags MP3 file with Camelot Key (TKEY) and BPM (TBPM) using ffmpeg."""
-    temp_out = file_path + ".temp.mp3"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i", file_path,
-        "-c", "copy",
-        "-metadata", f"initialkey={camelot_key}",
-        "-metadata", f"KEY={camelot_key}",
-        "-metadata", f"TBPM={int(round(bpm))}",
-        "-metadata", f"BPM={round(bpm, 1)}",
-        "-metadata", f"comment=Camelot: {camelot_key} | Key: {key_name} | {round(bpm, 1)} BPM",
-        temp_out
-    ]
-    try:
-        subprocess.run(cmd, check=True, capture_output=True)
-        os.replace(temp_out, file_path)
-    except Exception as e:
-        if os.path.exists(temp_out):
-            try:
-                os.remove(temp_out)
-            except Exception:
-                pass
+    """Tag key and BPM where DJ software reads them: TKEY (rekordbox) + TXXX:initialkey, TBPM, comment."""
+    from mutagen.id3 import ID3, ID3NoHeaderError, TBPM
+    from engine.local import write_dj_tags
+    from pathlib import Path
+
+    path = Path(file_path)
+    write_dj_tags(path, camelot=camelot_key, key_name=key_name, bpm=bpm, track_no=None, total=None)
+    if bpm and path.suffix.lower() == ".mp3":
+        try:
+            tags = ID3(path)
+        except ID3NoHeaderError:
+            tags = ID3()
+        tags["TBPM"] = TBPM(encoding=3, text=str(int(round(float(bpm)))))
+        tags.save(path, v2_version=3)
 
 
 def fetch_playlist_metadata(playlist_url: str) -> Dict[str, Any]:
@@ -105,90 +96,13 @@ def download_playlist_track(
             artist = entry.get("uploader", "Various Artists") or "Various Artists"
             title = raw_title.strip()
 
-    track_str = f"{index:03d}"
-    clean_artist = sanitize_filename(artist)
-    clean_title = sanitize_filename(title)
-    filename = f"{track_str}. {clean_artist} - {clean_title}.mp3"
-    out_path = os.path.join(output_dir, filename)
+    from engine.local import TrackRef, download_track
 
-    # Check if already downloaded
-    if os.path.exists(out_path) and os.path.getsize(out_path) > 100000:
-        print(f"[{index}/{total}] ⏩ Already exists: {filename}")
-        key_name, camelot_key = estimate_key(out_path)
-        bpm = estimate_bpm(out_path)
-        return {
-            "index": index,
-            "filename": filename,
-            "artist": artist,
-            "title": title,
-            "key": key_name,
-            "camelot": camelot_key,
-            "bpm": bpm,
-            "video_url": video_url,
-            "file_path": out_path
-        }
-
-    print(f"[{index}/{total}] ⬇️ Downloading: {clean_artist} – {clean_title}...")
-
-    metadata_args = (
-        f'-metadata title="{title}" '
-        f'-metadata artist="{artist}" '
-        f'-metadata album="{album_title}" '
-        f'-metadata track="{index}/{total}" '
-        f'-metadata genre="{genre}" '
-    )
-
-    cmd = [
-        "yt-dlp",
-        "--no-check-certificate",
-        "--remote-components", "ejs:github",
-        "--extractor-args", "youtube:player_client=mweb,tv,web_creator",
-        "-f", "ba/b",
-        "-x",
-        "--audio-format", "mp3",
-        "--audio-quality", "0",
-        "--embed-thumbnail",
-        "--add-metadata",
-        "--postprocessor-args", f"ffmpeg:{metadata_args}",
-        "-o", out_path,
-        video_url
-    ]
-
-    try:
-        subprocess.run(cmd, check=True, capture_output=True)
-    except Exception as e:
-        # Fallback to android client if mweb fails
-        cmd[cmd.index("youtube:player_client=mweb,tv,web_creator")] = "youtube:player_client=android,web"
-        try:
-            subprocess.run(cmd, check=True, capture_output=True)
-        except Exception as e2:
-            print(f"[{index}/{total}] ❌ Failed: {filename} ({e2})")
-            if os.path.exists(out_path):
-                try:
-                    os.remove(out_path)
-                except Exception:
-                    pass
-            return None
-
-    if os.path.exists(out_path) and os.path.getsize(out_path) > 100000:
-        print(f"[{index}/{total}] 🎼 Analyzing Key & BPM: {filename}...")
-        key_name, camelot_key = estimate_key(out_path)
-        bpm = estimate_bpm(out_path)
-        tag_audio_key_bpm(out_path, key_name, camelot_key, bpm)
-        print(f"[{index}/{total}] ✅ {camelot_key} ({key_name}) | {bpm} BPM -> {filename}")
-        return {
-            "index": index,
-            "filename": filename,
-            "artist": artist,
-            "title": title,
-            "key": key_name,
-            "camelot": camelot_key,
-            "bpm": bpm,
-            "video_url": video_url,
-            "file_path": out_path
-        }
-
-    return None
+    ref = TrackRef(artist=artist, title=title, url=video_url, source="url", album=album_title)
+    res = download_track(ref, output_dir, index=index, total=total, genre=genre, index_width=3)
+    if res:
+        res["video_url"] = video_url
+    return res
 
 
 def generate_playlist_files(output_dir: str, playlist_title: str, genre: str, url: str, items: List[Dict[str, Any]]):

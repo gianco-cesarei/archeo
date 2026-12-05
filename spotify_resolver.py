@@ -11,7 +11,6 @@ import os
 import sys
 import re
 import json
-import shlex
 import ssl
 import urllib.request
 import urllib.parse
@@ -21,8 +20,7 @@ from typing import List, Dict, Optional, Any
 
 # Internal imports
 sys.path.insert(0, os.path.dirname(__file__))
-from harmonic_analyzer import estimate_key, estimate_bpm
-from playlist_ingester import DEFAULT_AUDIO_ROOT, tag_audio_key_bpm
+from playlist_ingester import DEFAULT_AUDIO_ROOT
 
 SSL_CTX = ssl._create_unverified_context()
 HEADERS = {
@@ -94,6 +92,11 @@ def resolve_spotify_entity(url: str) -> Optional[Dict[str, Any]]:
     if sources:
         cover_url = sources[0].get("url", "")
 
+    # Release year only from Spotify's own release date (never the YouTube upload date).
+    # The embed gives it for single tracks; albums and playlists leave it empty.
+    iso = ((entity.get("releaseDate") or {}).get("isoString") or "")
+    year = int(iso[:4]) if iso[:4].isdigit() else None
+
     tracks_data = []
 
     if etype == "track":
@@ -106,6 +109,7 @@ def resolve_spotify_entity(url: str) -> Optional[Dict[str, Any]]:
             "album": title,
             "cover_url": cover_url,
             "duration_ms": entity.get("duration"),
+            "year": year,
             "query": f"{artist_str} - {title} Official Audio"
         })
     else:
@@ -150,147 +154,24 @@ def audio_duration_s(path: str) -> Optional[float]:
         return None
 
 
-def find_youtube_match(artist: str, title: str, duration_ms: int, n: int = 10) -> Optional[Dict[str, Any]]:
-    """Search YouTube and return the result whose duration is closest to Spotify's,
-    within DURATION_TOLERANCE_S. None if no result is close enough."""
-    target = duration_ms / 1000
-    first_artist = artist.split(",")[0].strip()
-    cmd = ["yt-dlp", "--no-update", "--flat-playlist", "-j", f"ytsearch{n}:{first_artist} {title}"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    except Exception:
-        return None
-    best = None
-    for line in r.stdout.splitlines():
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        dur = e.get("duration")
-        if not dur:
-            continue
-        diff = abs(dur - target)
-        if diff <= DURATION_TOLERANCE_S and (best is None or diff < best["diff"]):
-            url = e.get("url") or f"https://www.youtube.com/watch?v={e.get('id')}"
-            best = {"url": url, "title": e.get("title"), "duration": dur, "diff": diff}
-    return best
-
-
 def download_single_spotify_track(
     track_info: Dict[str, Any],
     output_dir: str,
     total: int,
-    genre: str = "Electronic"
+    genre: str = "Electronic",
+    library: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Downloads a single Spotify track audio stream, analyzes Camelot Key & BPM, and tags ID3."""
-    idx = track_info.get("index", 1)
-    artist = track_info.get("artist", "Various Artists")
-    title = track_info.get("title", f"Track_{idx}")
-    album = track_info.get("album", "Spotify Release")
-    query = track_info.get("query", f"{artist} - {title}")
-    cover_url = track_info.get("cover_url", "")
-    duration_ms = track_info.get("duration_ms")
+    """Download one Spotify track with the Drops web engine (engine/), analyze key & BPM, tag it.
 
-    clean_artist = sanitize_filename(artist)
-    clean_title = sanitize_filename(title)
-    track_str = f"{idx:02d}" if total < 100 else f"{idx:03d}"
-    filename = f"{track_str}. {clean_artist} - {clean_title}.mp3"
-    out_path = os.path.join(output_dir, filename)
+    The Spotify duration is an extra constraint: a file more than
+    DURATION_TOLERANCE_S away from it is discarded (engine.local.duration_guard).
+    """
+    from engine.local import download_track, ref_from_spotify
 
-    if os.path.exists(out_path) and duration_ms:
-        d = audio_duration_s(out_path)
-        if d is not None and abs(d - duration_ms / 1000) > DURATION_TOLERANCE_S:
-            print(f"[{idx}/{total}] ♻️ Wrong version on disk ({d:.0f}s vs {duration_ms/1000:.0f}s), re-downloading: {filename}")
-            os.remove(out_path)
-
-    if os.path.exists(out_path) and os.path.getsize(out_path) > 100000:
-        print(f"[{idx}/{total}] ⏩ Already exists: {filename}")
-        key_name, camelot_key = estimate_key(out_path)
-        bpm = estimate_bpm(out_path)
-        return {
-            "index": idx,
-            "filename": filename,
-            "artist": artist,
-            "title": title,
-            "key": key_name,
-            "camelot": camelot_key,
-            "bpm": bpm,
-            "file_path": out_path
-        }
-
-    print(f"[{idx}/{total}] ⬇️ Downloading: {clean_artist} – {clean_title}...")
-
-    # With a known Spotify duration, download the exact YouTube result that matches it.
-    target = f"ytsearch1:{query}"
-    if duration_ms:
-        match = find_youtube_match(artist, title, duration_ms)
-        if not match:
-            print(f"[{idx}/{total}] ⚠️ No YouTube version within ±{DURATION_TOLERANCE_S:.0f}s of {duration_ms/1000:.0f}s: {filename}")
-            return None
-        target = match["url"]
-
-    # shlex.quote: titles like 'Exotika (12" Mix)' broke yt-dlp's argument parsing.
-    metadata_args = " ".join(
-        f"-metadata {k}={shlex.quote(str(v))}"
-        for k, v in (("title", title), ("artist", artist), ("album", album),
-                     ("track", f"{idx}/{total}"), ("genre", genre))
+    ref = ref_from_spotify(track_info)
+    return download_track(
+        ref, output_dir, index=track_info.get("index", 1), total=total, genre=genre, library=library,
     )
-
-    cmd = [
-        "yt-dlp",
-        "--no-check-certificate",
-        "--remote-components", "ejs:github",
-        "--extractor-args", "youtube:player_client=mweb,tv,web_creator",
-        "-f", "ba/b",
-        "-x",
-        "--audio-format", "mp3",
-        "--audio-quality", "0",
-        "--embed-thumbnail",
-        "--add-metadata",
-        "--default-search", "ytsearch1",
-        "--postprocessor-args", f"ffmpeg:{metadata_args}",
-        "-o", out_path,
-        target
-    ]
-
-    try:
-        subprocess.run(cmd, check=True, capture_output=True)
-    except Exception as e:
-        # Fallback with alternate android client
-        cmd[cmd.index("youtube:player_client=mweb,tv,web_creator")] = "youtube:player_client=android,web"
-        try:
-            subprocess.run(cmd, check=True, capture_output=True)
-        except Exception as e2:
-            print(f"[{idx}/{total}] ❌ Failed: {filename} ({e2})")
-            if os.path.exists(out_path):
-                try: os.remove(out_path)
-                except Exception: pass
-            return None
-
-    if os.path.exists(out_path) and duration_ms:
-        d = audio_duration_s(out_path)
-        if d is not None and abs(d - duration_ms / 1000) > DURATION_TOLERANCE_S:
-            print(f"[{idx}/{total}] ❌ Downloaded audio is {d:.0f}s, Spotify says {duration_ms/1000:.0f}s; discarded: {filename}")
-            os.remove(out_path)
-            return None
-
-    if os.path.exists(out_path) and os.path.getsize(out_path) > 100000:
-        print(f"[{idx}/{total}] 🎼 Analyzing Key & BPM: {filename}...")
-        key_name, camelot_key = estimate_key(out_path)
-        bpm = estimate_bpm(out_path)
-        tag_audio_key_bpm(out_path, key_name, camelot_key, bpm)
-        print(f"[{idx}/{total}] ✅ {camelot_key} ({key_name}) | {bpm} BPM -> {filename}")
-        return {
-            "index": idx,
-            "filename": filename,
-            "artist": artist,
-            "title": title,
-            "key": key_name,
-            "camelot": camelot_key,
-            "bpm": bpm,
-            "file_path": out_path
-        }
-    return None
 
 
 def create_spotify_tracklist_md(target_dir: str, title: str, genre: str, tracks: List[Dict[str, Any]]):
@@ -317,7 +198,7 @@ def create_spotify_tracklist_md(target_dir: str, title: str, genre: str, tracks:
         f.write("\n".join(lines) + "\n")
 
 
-def ingest_spotify_link(url: str, genre: str = "Electronic", workers: int = 4) -> Optional[Dict[str, Any]]:
+def ingest_spotify_link(url: str, genre: str = "Electronic", workers: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Full parallel workflow to ingest any Spotify Link into Drops."""
     print("=" * 65)
     print(" 🟢 SPOTIFY INGESTION & REKORDBOX PREP ENGINE 🟢 ")
@@ -336,6 +217,11 @@ def ingest_spotify_link(url: str, genre: str = "Electronic", workers: int = 4) -
     target_dir = os.path.join(DEFAULT_AUDIO_ROOT, clean_folder_name)
     os.makedirs(target_dir, exist_ok=True)
 
+    from engine import PARALLEL
+    from engine.local import Library
+    workers = workers or PARALLEL
+    library = Library(DEFAULT_AUDIO_ROOT)
+
     print(f"🎵 Title: {title} ({entity.get('type').upper()})")
     print(f"📊 Total Tracks Found: {total_tracks}")
     print(f"📂 Output Folder: {target_dir}")
@@ -350,7 +236,8 @@ def ingest_spotify_link(url: str, genre: str = "Electronic", workers: int = 4) -
                 t,
                 target_dir,
                 total_tracks,
-                genre
+                genre,
+                library,
             ): t for t in tracks
         }
         for future in as_completed(futures):
